@@ -4,7 +4,7 @@ import BaseView from './components/BaseView';
 import QuizView from './components/QuizView';
 import Shop from './components/Shop';
 import PixelButton from './components/PixelButton';
-import { generateQuizContent, generateTts } from './services/geminiService';
+import { generateQuizContent, generateTts, getOfflineData } from './services/geminiService';
 import { GameMode, PlayerState, QuizItem, ShopItem, RankTier } from './types';
 
 // Define Consumable Items for the Poro
@@ -77,37 +77,49 @@ const App: React.FC = () => {
   }, [player]);
 
   const startLesson = async () => {
-    setLoading(true);
-    // Pick a random trivia
-    setLoadingTip(LCK_TRIVIA[Math.floor(Math.random() * LCK_TRIVIA.length)]);
+    try {
+        setLoading(true);
+        // Pick a random trivia
+        setLoadingTip(LCK_TRIVIA[Math.floor(Math.random() * LCK_TRIVIA.length)]);
+    
+        setMode(GameMode.LEARNING);
+        setQuestions([]);
+        
+        const topics: ('vocab' | 'stream' | 'social')[] = ['vocab', 'stream', 'social'];
+        const randomTopic = topics[Math.floor(Math.random() * topics.length)];
+        
+        // 1. Generate Text Content
+        let newQuestions = await generateQuizContent(randomTopic);
 
-    setMode(GameMode.LEARNING);
-    setQuestions([]);
-    
-    const topics: ('vocab' | 'stream' | 'social')[] = ['vocab', 'stream', 'social'];
-    const randomTopic = topics[Math.floor(Math.random() * topics.length)];
-    
-    // 1. Generate Text Content
-    const newQuestions = await generateQuizContent(randomTopic);
-    
-    if (newQuestions.length > 0) {
-        // 2. Pre-load Audio for ALL questions before showing the game
-        // This ensures instant playback when the user clicks the button
-        await Promise.all(newQuestions.map(async (q) => {
-            try {
-                const audioData = await generateTts(q.koreanText);
-                if (audioData) {
-                    q.audioData = audioData;
+        // Emergency safety: if service returns empty, assume connection/logic failure and force offline data
+        if (!newQuestions || newQuestions.length === 0) {
+            console.warn("Received empty questions, forcing offline data");
+            newQuestions = getOfflineData();
+        }
+        
+        if (newQuestions.length > 0) {
+            // 2. Pre-load Audio for ALL questions before showing the game
+            // This ensures instant playback when the user clicks the button
+            await Promise.all(newQuestions.map(async (q) => {
+                try {
+                    const audioData = await generateTts(q.koreanText);
+                    if (audioData) {
+                        q.audioData = audioData;
+                    }
+                } catch (e) {
+                    console.warn(`Failed to preload audio for ${q.koreanText}`);
                 }
-            } catch (e) {
-                console.warn(`Failed to preload audio for ${q.koreanText}`);
-            }
-        }));
-
-        setQuestions(newQuestions);
-    }
+            }));
     
-    setLoading(false);
+            setQuestions(newQuestions);
+        }
+    } catch (e) {
+        console.error("Critical error starting lesson", e);
+        // Absolute last resort
+        setQuestions(getOfflineData());
+    } finally {
+        setLoading(false);
+    }
   };
 
   const handleCancelLoading = () => {
@@ -304,9 +316,11 @@ const App: React.FC = () => {
         />
       )}
 
+      {/* Legacy Error UI - Should theoretically never be reached now due to forced fallback */}
       {mode === GameMode.LEARNING && questions.length === 0 && !loading && (
         <div className="text-center p-6 border-2 border-red-500 bg-gray-900 animate-fade-in">
             <p className="mb-4 text-white text-lg">連線失敗。</p>
+            <p className="mb-4 text-gray-400 text-sm">Nexus is destroying... please try again.</p>
             <PixelButton onClick={() => setMode(GameMode.HOME)} variant="neutral">返回基地</PixelButton>
         </div>
       )}
