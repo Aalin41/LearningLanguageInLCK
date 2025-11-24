@@ -179,7 +179,6 @@ const OFFLINE_DATA: QuizItem[] = [
     correctAnswer: '五連殺',
     context: '一名玩家在短時間內連續擊殺敵方 5 名英雄，是遊戲中最高的榮耀。'
   },
-  // Added more offline data
   {
     id: 'off_7',
     type: QuizType.VOCAB,
@@ -272,14 +271,18 @@ const OFFLINE_DATA: QuizItem[] = [
   }
 ];
 
+// Helper: Get robust offline data without mutation side effects
+export const getOfflineData = () => {
+    return [...OFFLINE_DATA].sort(() => 0.5 - Math.random()).slice(0, 3);
+};
+
 export const generateQuizContent = async (topic: 'stream' | 'social' | 'vocab'): Promise<QuizItem[]> => {
   // If no API key, immediately fallback
   if (!process.env.API_KEY) {
     console.warn("No API Key found, using offline data.");
-    return OFFLINE_DATA.sort(() => 0.5 - Math.random()).slice(0, 3);
+    return getOfflineData();
   }
 
-  const ai = new GoogleGenAI({ apiKey: process.env.API_KEY });
   const modelId = "gemini-2.5-flash";
 
   let prompt = "";
@@ -320,55 +323,76 @@ export const generateQuizContent = async (topic: 'stream' | 'social' | 'vocab'):
     type = QuizType.LISTENING;
   }
 
-  try {
-    const response = await ai.models.generateContent({
-      model: modelId,
-      contents: prompt,
-      config: {
-        responseMimeType: "application/json",
-        responseSchema: {
-          type: Type.ARRAY,
-          items: {
-            type: Type.OBJECT,
-            properties: {
-              koreanText: { type: Type.STRING },
-              pronunciation: { type: Type.STRING, description: "Romanized pronunciation, e.g. 'Mi-deu'" },
-              translation: { type: Type.STRING, description: "Meaning in Traditional Chinese" },
-              wrong1: { type: Type.STRING, description: "Wrong meaning in Traditional Chinese" },
-              wrong2: { type: Type.STRING, description: "Wrong meaning in Traditional Chinese" },
-              wrong3: { type: Type.STRING, description: "Wrong meaning in Traditional Chinese" },
-              context: { type: Type.STRING, description: "Brief explanation in Traditional Chinese" }
-            },
-            required: ["koreanText", "pronunciation", "translation", "wrong1", "wrong2", "wrong3", "context"]
-          }
+  // Retry logic wrapper
+  const fetchWithRetry = async (retries: number) => {
+    for (let i = 0; i <= retries; i++) {
+        try {
+            // Re-initialize client inside try block to handle config errors safely
+            const ai = new GoogleGenAI({ apiKey: process.env.API_KEY });
+            
+            const response = await ai.models.generateContent({
+                model: modelId,
+                contents: prompt,
+                config: {
+                    responseMimeType: "application/json",
+                    // Set safety settings to BLOCK_NONE to prevent game terms like "kill" being flagged
+                    safetySettings: [
+                        { category: 'HARM_CATEGORY_HATE_SPEECH', threshold: 'BLOCK_NONE' },
+                        { category: 'HARM_CATEGORY_HARASSMENT', threshold: 'BLOCK_NONE' },
+                        { category: 'HARM_CATEGORY_SEXUALLY_EXPLICIT', threshold: 'BLOCK_NONE' },
+                        { category: 'HARM_CATEGORY_DANGEROUS_CONTENT', threshold: 'BLOCK_NONE' }
+                    ],
+                    responseSchema: {
+                        type: Type.ARRAY,
+                        items: {
+                            type: Type.OBJECT,
+                            properties: {
+                                koreanText: { type: Type.STRING },
+                                pronunciation: { type: Type.STRING, description: "Romanized pronunciation" },
+                                translation: { type: Type.STRING, description: "Meaning in Traditional Chinese" },
+                                wrong1: { type: Type.STRING, description: "Wrong meaning" },
+                                wrong2: { type: Type.STRING, description: "Wrong meaning" },
+                                wrong3: { type: Type.STRING, description: "Wrong meaning" },
+                                context: { type: Type.STRING, description: "Brief explanation in Traditional Chinese" }
+                            },
+                            required: ["koreanText", "pronunciation", "translation", "wrong1", "wrong2", "wrong3", "context"]
+                        }
+                    }
+                }
+            });
+
+            const data = JSON.parse(response.text || "[]");
+            
+            const quizItems = data.map((item: any) => ({
+                id: Math.random().toString(36).substring(7),
+                type: type,
+                koreanText: item.koreanText,
+                pronunciation: item.pronunciation,
+                translation: item.translation,
+                correctAnswer: item.translation,
+                options: [item.translation, item.wrong1, item.wrong2, item.wrong3].sort(() => Math.random() - 0.5),
+                context: item.context,
+                audioData: undefined 
+            }));
+
+            if (!quizItems || quizItems.length === 0) {
+                throw new Error("Gemini returned empty or invalid quiz items");
+            }
+
+            return quizItems;
+        } catch (e) {
+            if (i === retries) throw e;
+            console.warn(`Attempt ${i + 1} failed, retrying...`);
+            await new Promise(r => setTimeout(r, 1000)); // wait 1s before retry
         }
-      }
-    });
-
-    const data = JSON.parse(response.text || "[]");
-    
-    const quizItems = data.map((item: any) => ({
-        id: Math.random().toString(36).substring(7),
-        type: type,
-        koreanText: item.koreanText,
-        pronunciation: item.pronunciation,
-        translation: item.translation,
-        correctAnswer: item.translation,
-        options: [item.translation, item.wrong1, item.wrong2, item.wrong3].sort(() => Math.random() - 0.5),
-        context: item.context,
-        audioData: undefined 
-    }));
-
-    // CRITICAL: Ensure we never return an empty list if API succeeds but yields no items
-    if (!quizItems || quizItems.length === 0) {
-        throw new Error("Gemini returned empty or invalid quiz items");
     }
+  };
 
-    return quizItems;
-
+  try {
+    const items = await fetchWithRetry(1); // Try twice total
+    return items || getOfflineData();
   } catch (error) {
     console.warn("Gemini API Error (using fallback):", error);
-    // FALLBACK: Return random offline questions
-    return OFFLINE_DATA.sort(() => 0.5 - Math.random()).slice(0, 3);
+    return getOfflineData();
   }
 };
